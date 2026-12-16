@@ -64,9 +64,15 @@ Both the compiler plugin and the dispatch library support NPU DSL models alongsi
 
 - **Compiler plugin** (`compiler/npudsl_compiler.cc`): when `NPUDSL_MODELS` is set to one or more NPU DSL package
   directories (`;` separated on Windows, `:` on POSIX), generic LLM `prefill` / `decode` subgraphs (`token_ids` +
-  `positions` inputs) are partitioned as a single `DISPATCH_OP` per signature and compiled into one shared `NPUDSL\0\0`
-  bundle without invoking OpenVINO. When `NPUDSL_MODELS` is unset or a subgraph is not an LLM prefill/decode graph,
-  the OpenVINO compiler path runs unchanged.
+  `positions` inputs) are partitioned as a single `DISPATCH_OP` per signature. At compile time the decode subgraph's
+  constants are offered to the NPU DSL library as host tensors of format `tflite` (keys: `compiler/npudsl_tensors.cc`,
+  the rule of the NPU DSL repository's `eng/models_e2e/common/tflite_source.py`). The library picks the package made for
+  this model: built for this NPU, and whose `model.json` `sources` contract the constants fulfil (every weight the kernels
+  read with its type and shape, the constants they assume by value), and converts its weights into one shared
+  `NPUDSL\0\0` bundle (`npudsl_catalog_pick`, `npudsl_bundle_from_sources`). The plugin holds no model knowledge and
+  never parses `model.json`. When `NPUDSL_MODELS` is unset, a subgraph is not an LLM prefill/decode graph, or no package
+  fits the model (the reason is logged), the OpenVINO compiler path runs unchanged. LiteRT-LM JIT-compiles with the plugin
+  when given its directory (`litert_lm_advanced_main --litert_compiler_lib_dir=<dir>`).
 - **Dispatch library** (`dispatch/npudsl_dispatch.cc`): a `DISPATCH_OP` whose bytecode starts with `NPUDSL\0\0` carries
   NPU DSL model packages (whole-model fused kernels, their weights and `model.json`, one package per NPU). Its
   invocation context does not touch OpenVINO: it loads the NPU DSL library (`npudsl.dll` / `libnpudsl.so`, looked for

@@ -319,10 +319,20 @@ litert_test(
 
 litert_lib(
     name = "npudsl_compiler",
-    srcs = ["npudsl_compiler.cc"],
-    hdrs = ["npudsl_compiler.h"],
+    srcs = [
+        "npudsl_compiler.cc",
+        "npudsl_tensors.cc",
+    ],
+    hdrs = [
+        "npudsl_compiler.h",
+        "npudsl_tensors.h",
+    ],
     copts = _EXCEPTIONS_COPTS,
     features = ["-use_header_modules"],  # Incompatible with -fexceptions.
+    linkopts = select({
+        "@platforms//os:windows": [],
+        "//conditions:default": ["-ldl"],
+    }),
     deps = [
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
@@ -331,9 +341,9 @@ litert_lib(
         "//litert/cc:litert_element_type",
         "//litert/cc:litert_expected",
         "//litert/compiler/cc:litert_model",
+        "//litert/vendors/intel_openvino/dispatch:npudsl_headers",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -342,7 +352,7 @@ litert_test(
     srcs = ["npudsl_compiler_test.cc"],
     copts = _EXCEPTIONS_COPTS,
     features = ["-use_header_modules"],  # Incompatible with -fexceptions.
-    # No OpenVINO runtime dependency (pure subgraph matching & bundle packing).
+    # No OpenVINO runtime dependency (subgraph matching and the host-tensor key rule).
     deps = [
         ":npudsl_compiler",
         "//litert/c:litert_common",

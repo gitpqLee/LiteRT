@@ -30,7 +30,7 @@ extern "C" {
 typedef struct npudsl_tensor {
     size_t struct_size;
     const char * name;
-    const char * type;          /* ggml type name ("f32", "f16", "bf16", "q4_0", "q8_0", ...) */
+    const char * type;          /* ggml type name ("f32", "f16", "bf16", "q4_0", "q8_0", ...; format tflite: "f32" "f16" "i8" "i4") */
     uint32_t n_dims;
     int64_t ne[4];              /* innermost first, trailing dimensions 1 */
     const void * data;
@@ -40,7 +40,8 @@ typedef struct npudsl_tensor {
 typedef struct npudsl_tensor_source {
     size_t struct_size;
     void * ctx;
-    const char * format;        /* naming and typing of the tensors, as manifests' sources.format: "gguf" */
+    const char * format;        /* naming and typing of the tensors, as manifests' sources.format: "gguf", "tflite" (the keys of
+                                   eng/models_e2e/common/tflite_source.py, a quantized tensor's scales as "<key>#scales") */
     /* fill *out (its struct_size set by the caller) and return NPUDSL_OK, or return NPUDSL_ENOTFOUND */
     int (*find)(void * ctx, const char * name, npudsl_tensor * out);
     int file_backed;            /* 1: the data is a read-only file mapping whose pages can be dropped and re-read */
@@ -116,7 +117,9 @@ typedef struct npudsl_lm_options {
 } npudsl_lm_options;
 
 /* Pick, create and fill. `weights` may be NULL (blob packages only). On failure `err` says why each package of the
- * catalog was not taken. The catalog may be freed afterwards. */
+ * catalog was not taken. The catalog may be freed afterwards. A package with a `sources` block is taken with `weights`
+ * only when they fulfil its contract: every source tensor with an accepted type and shape, every constant its value
+ * (npudsl_model_check_sources). */
 int npudsl_lm_open(const npudsl_catalog * catalog, const npudsl_tensor_source * weights, const npudsl_lm_options * options,
                    npudsl_lm ** out, char * err, size_t err_size);
 /* Open the package the host chose (a catalog's npudsl_catalog_model, or npudsl_model_load), e.g. the one a framework's
@@ -125,6 +128,18 @@ int npudsl_lm_open(const npudsl_catalog * catalog, const npudsl_tensor_source * 
 int npudsl_lm_open_model(const npudsl_model * model, const npudsl_tensor_source * weights, const npudsl_lm_options * options,
                          npudsl_lm ** out, char * err, size_t err_size);
 void npudsl_lm_free(npudsl_lm * lm);
+/* The package made for a host model, without opening it: the first one built for this NPU (NPUDSL_EDEVICE without one)
+ * whose sources `weights` fulfil (every tensor, type, shape and constant: no fallback to a blob package, unlike
+ * npudsl_lm_open); without `weights`, the first with a blob package. *out points into the catalog. NPUDSL_ENOTFOUND
+ * with each package's reason in `err`. */
+int npudsl_catalog_pick(const npudsl_catalog * catalog, const npudsl_tensor_source * weights, const npudsl_model ** out, char * err,
+                        size_t err_size);
+/* A bundle of one package made from host tensors on the host (no NPU): `model`'s model.json and kernel ELFs as they are
+ * and its blob package converted from `weights` (which must fulfil its sources). `alloc(ctx, bytes)` gives the bundle's
+ * memory (zeroed or not), which then holds the whole bundle ("<model name>/<file>" names). The bytecode a LiteRT compiler
+ * plugin emits for a TFLite model the package was made for. */
+int npudsl_bundle_from_sources(const npudsl_model * model, const npudsl_tensor_source * weights, void * (*alloc)(void * ctx, uint64_t bytes),
+                               void * ctx, char * err, size_t err_size);
 const char * npudsl_lm_error(const npudsl_lm * lm);
 /* the package chosen; its strings are valid while the lm lives */
 const npudsl_model_info * npudsl_lm_info(const npudsl_lm * lm);
@@ -242,6 +257,8 @@ typedef struct npudsl_host_api {
     int (*lm_fill)(npudsl_lm *, const uint32_t *, size_t);
     int (*lm_open_model)(const npudsl_model *, const npudsl_tensor_source *, const npudsl_lm_options *, npudsl_lm **, char *, size_t);
     int (*catalog_add_bundle)(npudsl_catalog *, const void *, uint64_t, const char *);
+    int (*catalog_pick)(const npudsl_catalog *, const npudsl_tensor_source *, const npudsl_model **, char *, size_t);
+    int (*bundle_from_sources)(const npudsl_model *, const npudsl_tensor_source *, void * (*)(void *, uint64_t), void *, char *, size_t);
 } npudsl_host_api;
 
 NPUDSL_EXPORT const npudsl_host_api * npudsl_get_host_api(void);

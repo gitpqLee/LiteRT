@@ -12,128 +12,92 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "litert/vendors/intel_openvino/compiler/npudsl_compiler.h"
-
-#include <cstdint>
-#include <cstring>
-#include <filesystem>  // NOLINT
-#include <fstream>
-#include <map>
 #include <string>
-#include <system_error>  // NOLINT
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "litert/vendors/intel_openvino/compiler/npudsl_compiler.h"
+#include "litert/vendors/intel_openvino/compiler/npudsl_tensors.h"
 
 namespace litert::openvino::npudsl {
 namespace {
 
-namespace fs = std::filesystem;
+// The location names of the official Qwen3.5-4B_mixed_int4.litertlm (litert_torch export), shortened to what the rule reads.
+constexpr char kPrefix[] =
+    "LiteRTExportableModuleForDecoderOnlyLMGenerate/"
+    "transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5ForCausalLM_model/"
+    "litert_torch.generative.export_hf.model_ext.qwen3_5.patch.PatchedQwen3_5TextModel_model/"
+    "transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5DecoderLayer_3/";
 
-void WriteFile(const fs::path& path, const std::string& content) {
-  fs::create_directories(path.parent_path());
-  std::ofstream out(path, std::ios::binary);
-  out.write(content.data(), static_cast<std::streamsize>(content.size()));
-}
-
-void WriteToyPackage(const fs::path& dir, const std::string& device_key,
-                     bool with_aux = false) {
-  std::string pipeline = with_aux
-                             ? R"(, "pipeline": {
-                                   "long_rope": {"from": 32, "table": "Rope", "file": "rope_long.bin"},
-                                   "ngram_embedding": {"index": "ngram.idx"}
-                                 })"
-                             : "";
-  std::string manifest =
-      R"({"format":"npudsl-model","version":1,"name":"toy","target":{"device_key":")" +
-      device_key +
-      R"("},"limits":{"vocab":37,"max_seq":64},"kernels":{"decode":{"name":"toy_decode"},"prefill":{"name":"toy_prefill"}},"package":{"index":"idx.txt","globals":"g.bin","layers":["l0.bin"]})" +
-      pipeline + "}";
-  WriteFile(dir / "model.json", manifest);
-  WriteFile(dir / ("npu" + device_key + "_toy_decode.elf"), "ELF-D");
-  WriteFile(dir / ("npu" + device_key + "_toy_prefill.elf"), "ELF-P");
-  WriteFile(dir / "idx.txt", "g.bin E 0 4\n");
-  WriteFile(dir / "g.bin", "\x01\x02\x03\x04");
-  WriteFile(dir / "l0.bin", std::string(100, '\x05'));
-  if (with_aux) {
-    WriteFile(dir / "rope_long.bin", "ROPE");
-    WriteFile(dir / "ngram.idx", "ngram_table.bin\n4 0 16\n");
-    WriteFile(dir / "ngram_table.bin", "NGRAM");
-  }
-}
-
-std::map<std::string, std::string> ParseBundle(const std::string& b) {
-  EXPECT_GE(b.size(), 16u);
-  EXPECT_EQ(std::memcmp(b.data(), "NPUDSL\0\0", 8), 0);
-  uint32_t version = 0, count = 0;
-  std::memcpy(&version, b.data() + 8, 4);
-  std::memcpy(&count, b.data() + 12, 4);
-  EXPECT_EQ(version, 1u);
-  std::map<std::string, std::string> files;
-  size_t at = 16;
-  for (uint32_t i = 0; i < count; ++i) {
-    uint64_t off = 0, size = 0;
-    uint32_t len = 0;
-    std::memcpy(&off, b.data() + at, 8);
-    std::memcpy(&size, b.data() + at + 8, 8);
-    std::memcpy(&len, b.data() + at + 16, 4);
-    std::string name(b.data() + at + 20, len);
-    at += ((20 + static_cast<size_t>(len) + 7) / 8) * 8;
-    EXPECT_EQ(off % 64u, 0u);
-    EXPECT_LE(off + size, b.size());
-    files[name] = b.substr(static_cast<size_t>(off), static_cast<size_t>(size));
-  }
-  return files;
-}
+std::string Loc(const std::string& rest) { return std::string(kPrefix) + rest; }
 
 TEST(NpuDslCompilerTest, FormatCallInfoDefaultAndReordered) {
-  LlmSubgraphInfo decode_default{true, 0, 1, 0, 1, 262144};
+  LlmSubgraphInfo decode_default{true, 0, 1, 0};
   EXPECT_EQ(FormatCallInfo(decode_default), "decode");
-
-  LlmSubgraphInfo prefill_default{false, 0, 1, -1, 1024, 0};
+  LlmSubgraphInfo prefill_default{false, 0, 1, -1};
   EXPECT_EQ(FormatCallInfo(prefill_default), "prefill");
-
-  LlmSubgraphInfo decode_reordered{true, 3, 2, 1, 1, 262144};
+  LlmSubgraphInfo decode_reordered{true, 3, 2, 1};
   EXPECT_EQ(FormatCallInfo(decode_reordered), "decode;3,2,1");
-
-  LlmSubgraphInfo prefill_reordered{false, 5, 4, -1, 128, 0};
+  LlmSubgraphInfo prefill_reordered{false, 5, 4, -1};
   EXPECT_EQ(FormatCallInfo(prefill_reordered), "prefill;5,4");
 }
 
-TEST(NpuDslCompilerTest, BuildBundleFromDirectoryAndAuxFiles) {
-  const fs::path root = fs::path(::testing::TempDir()) / "npudsl_compiler_test";
-  std::error_code ec;
-  fs::remove_all(root, ec);
-  WriteToyPackage(root / "toy_6010", "6010", /*with_aux=*/true);
-  WriteToyPackage(root / "toy_5010", "5010", /*with_aux=*/false);
-
-  // Passing the parent directory expands both packages.
-  auto bundle = BuildBundleFromPackages({root.string()});
-  ASSERT_TRUE(bundle.HasValue()) << bundle.Error().Message();
-
-  const auto files = ParseBundle(bundle.Value());
-  EXPECT_EQ(files.at("toy_6010/npu6010_toy_decode.elf"), "ELF-D");
-  EXPECT_EQ(files.at("toy_6010/l0.bin"), std::string(100, '\x05'));
-  EXPECT_EQ(files.at("toy_6010/rope_long.bin"), "ROPE");
-  EXPECT_EQ(files.at("toy_6010/ngram.idx"), "ngram_table.bin\n4 0 16\n");
-  EXPECT_EQ(files.at("toy_6010/ngram_table.bin"), "NGRAM");
-  EXPECT_EQ(files.at("toy_5010/npu5010_toy_prefill.elf"), "ELF-P");
-
-  fs::remove_all(root, ec);
+TEST(NpuDslTensorsTest, LevelAttributes) {
+  EXPECT_EQ(LevelAttr("transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5DecoderLayer_3"), "3");
+  EXPECT_EQ(LevelAttr("torch.nn.modules.linear.Linear_in_proj_qkv"), "in_proj_qkv");
+  EXPECT_EQ(LevelAttr("litert_torch.generative.export_hf.model_ext.qwen3_5.patch.PatchedQwen3_5GatedDeltaNet_linear_attn"),
+            "linear_attn");
+  EXPECT_EQ(LevelAttr("Qwen3_5RMSNorm_input_layernorm"), "input_layernorm");
+  EXPECT_EQ(LevelAttr("LiteRTExportableModuleForDecoderOnlyLMGenerate"), "");
+  EXPECT_EQ(LocationPath(Loc("torch.nn.modules.linear.Linear_k_proj")), "model.model.3.k_proj");
 }
 
-TEST(NpuDslCompilerTest, BuildBundleFailsWhenFileMissing) {
-  const fs::path root =
-      fs::path(::testing::TempDir()) / "npudsl_compiler_missing";
-  std::error_code ec;
-  fs::remove_all(root, ec);
-  WriteToyPackage(root / "toy_6010", "6010");
-  fs::remove(root / "toy_6010" / "l0.bin", ec);
+TEST(NpuDslTensorsTest, FusedLocationsResolveToTheirOwnLeaf) {
+  // k_proj's name also lists the attention module and q_proj; up_proj's also lists gate_proj (the converter fuses locations)
+  const std::string attn = Loc("transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5Attention_self_attn");
+  const std::string q = attn + "/torch.nn.modules.linear.Linear_q_proj";
+  const std::string k = attn + "/torch.nn.modules.linear.Linear_k_proj";
+  const std::string mlp = Loc("transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5MLP_mlp");
+  const std::string gate = mlp + "/torch.nn.modules.linear.Linear_gate_proj";
+  const std::string up = mlp + "/torch.nn.modules.linear.Linear_up_proj";
+  EXPECT_EQ(Candidates(attn + ";;" + q + ";;" + k + ";"),
+            (std::vector<std::string>{"model.model.3.self_attn.q_proj", "model.model.3.self_attn.k_proj"}));
+  std::vector<KeyInput> in = {
+      {attn + ";;" + q + ";;" + k + ";", "FULLY_CONNECTED", 1, "", 10, 1024 * 2560},
+      {attn + ";;" + q + ";", "FULLY_CONNECTED", 1, "", 11, 8192 * 2560},
+      {up + ";;" + gate + ";", "FULLY_CONNECTED", 1, "", 12, 9216 * 2560},
+      {gate + ";", "FULLY_CONNECTED", 1, "", 13, 9216 * 2560},
+  };
+  EXPECT_EQ(ResolveKeys(in), (std::vector<std::string>{"model.model.3.self_attn.k_proj", "model.model.3.self_attn.q_proj",
+                                                       "model.model.3.mlp.up_proj", "model.model.3.mlp.gate_proj"}));
+}
 
-  auto bundle = BuildBundleFromPackages({(root / "toy_6010").string()});
-  EXPECT_FALSE(bundle.HasValue());
+TEST(NpuDslTensorsTest, SharedPathsAndAnonymousConstants) {
+  const std::string gdn = Loc("litert_torch.generative.export_hf.model_ext.qwen3_5.patch.PatchedQwen3_5GatedDeltaNet_linear_attn");
+  const std::string norm = Loc("transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5RMSNorm_input_layernorm");
+  std::vector<KeyInput> in = {
+      {gdn + ";1", "DEPTHWISE_CONV_2D", 1, "", 5, 4 * 8192},          // the largest holder keeps the path
+      {gdn + ";", "FULLY_CONNECTED", 2, "", 3, 32},                   // dt_bias: by its consumer
+      {gdn + ";2", "MUL", 1, "", 7, 32},                              // -exp(A_log)
+      {gdn + ";", "ADD", 1, "", 8, 1},                                // two scalars of one consumer kind:
+      {gdn + ";", "ADD", 1, "", 9, 1},                                //   numbered in the order of first use
+      {norm + ";1", "MUL", 1, "", 1, 2560},
+      {norm + ";", "ADD", 1, "", 0, 1},                               // the norm's eps
+      {"arith.constant2403", "EMBEDDING_LOOKUP", 1, "model.model.embed_tokens", 0, 248320LL * 2560},
+  };
+  EXPECT_EQ(ResolveKeys(in), (std::vector<std::string>{
+                                 "model.model.3.linear_attn", "model.model.3.linear_attn/FULLY_CONNECTED:2",
+                                 "model.model.3.linear_attn/MUL:1", "model.model.3.linear_attn/ADD:1",
+                                 "model.model.3.linear_attn/ADD:1#2", "model.model.3.input_layernorm",
+                                 "model.model.3.input_layernorm/ADD:1", "model.model.embed_tokens/EMBEDDING_LOOKUP:1"}));
+}
 
-  fs::remove_all(root, ec);
+TEST(NpuDslTensorsTest, OpNames) {
+  EXPECT_EQ(OpName(9), "FULLY_CONNECTED");
+  EXPECT_EQ(OpName(4), "DEPTHWISE_CONV_2D");
+  EXPECT_EQ(OpName(7), "EMBEDDING_LOOKUP");
+  EXPECT_EQ(OpName(209), "STABLEHLO_CASE");
+  EXPECT_EQ(OpName(4000), "OP4000");
 }
 
 }  // namespace

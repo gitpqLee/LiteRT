@@ -50,6 +50,17 @@ _EXCEPTIONS_COPTS = select({
     "//conditions:default": ["-fexceptions"],
 })
 
+# The NPU DSL host API headers (vendored from the NPU DSL repository's eng/model_runner/include), for the
+# compiler plugin's NPU DSL route (compiler/npudsl_compiler.cc).
+litert_lib(
+    name = "npudsl_headers",
+    hdrs = [
+        "npudsl/npudsl_host.h",
+        "npudsl/npudsl_runner.h",
+    ],
+    visibility = ["//litert/vendors/intel_openvino:__subpackages__"],
+)
+
 litert_dynamic_lib(
     name = "dispatch_api",
     srcs = [

@@ -182,22 +182,24 @@ int npudsl_lm_snapshot(npudsl_lm * lm, void * dst, uint64_t bytes);
 int npudsl_lm_restore(npudsl_lm * lm, const void * src, uint64_t bytes);
 
 /* ---- the library boundary -------------------------------------------------------------------------------
- * The shared library (npudsl.dll / libnpudsl.so, CMake target npudsl) exports exactly one symbol,
- * npudsl_get_host_api. An adapter loads the library at run time (LoadLibrary / dlopen), resolves that symbol and
+ * The shared library (npudsl.dll / libnpudsl.so, CMake target npudsl) exports one symbol per header: npudsl_get_host_api
+ * here and npudsl_get_runner_api (npudsl_runner_api.h: the runner itself, sessions included). An adapter loads the library at run time (LoadLibrary / dlopen), resolves that symbol and
  * calls through the table: the framework's build needs this header only, never the DSL build (no generic_compute,
  * Level Zero or C runtime of ours in it), and one library serves every framework. The table only grows: check
  * struct_size covers the members you use, and `version`. */
 
 #define NPUDSL_HOST_API_VERSION 1
 
-#if defined(NPUDSL_SHARED_BUILD)
-#    if defined(_WIN32)
-#        define NPUDSL_EXPORT __declspec(dllexport)
+#if !defined(NPUDSL_EXPORT)
+#    if defined(NPUDSL_SHARED_BUILD)
+#        if defined(_WIN32)
+#            define NPUDSL_EXPORT __declspec(dllexport)
+#        else
+#            define NPUDSL_EXPORT __attribute__((visibility("default")))
+#        endif
 #    else
-#        define NPUDSL_EXPORT __attribute__((visibility("default")))
+#        define NPUDSL_EXPORT
 #    endif
-#else
-#    define NPUDSL_EXPORT
 #endif
 
 typedef struct npudsl_host_api {

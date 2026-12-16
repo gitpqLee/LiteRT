@@ -16,9 +16,19 @@
  *                          npudsl_runner_fill) / npudsl_runner_seek / npudsl_runner_snapshot, _restore / npudsl_runner_reset
  *   npudsl_runner_free
  *
+ * Sessions (API 6): one model, several conversations. A runner made with npudsl_runner_options::share_model_with is a session: it uses the
+ * device, kernels, weights and scratch of the runner it was given and allocates only its own state (state, KV pages, layer table, io, config,
+ * position, pipeline state; with expert offload also its own pools, prefill ring and SSD reader). Create the model runner (create, load the weights), then for each conversation a session (create with
+ * share_model_with, prepare) and use it like any runner. The model runner itself needs no prepare and is not meant to evaluate. Sessions of
+ * one model may be used from different threads: every call that touches the device is serialized per model (one launch at a time), which is why
+ * the scratch (what a kernel needs inside one launch) is one set for all of them; an io buffer is each session's own, since its content outlives the call.
+ * npudsl_runner_free of the model runner while sessions live releases it when the last session is freed.
+ *
  * Errors: functions returning int return NPUDSL_OK (0) or a negative NPUDSL_E*; the message is available from
  * npudsl_runner_error (or the err buffer of the constructors). A device failure poisons the runner permanently;
- * reset never recovers a poisoned runner. Not thread-safe: one caller at a time per runner.
+ * reset never recovers a poisoned runner. A launch whose completion is unknown (the submit or the wait threw) poisons every runner of that device, the model runner and its
+ * sessions and the runners made with share_device_with: it may still be writing the scratch they share. Not thread-safe: one caller at a time per runner (sessions of one model, and runners that share a device,
+ * may be called from different threads).
  * Structures with struct_size are versioned by size: set struct_size = sizeof(T) before passing them in.
  */
 #ifndef NPUDSL_RUNNER_H
@@ -31,8 +41,10 @@
 extern "C" {
 #endif
 
-#define NPUDSL_RUNNER_API_VERSION 3   /* 2: the source_* fields of npudsl_model_info are npudsl_sources.h's npudsl_sources_info; 3: package files,
-                                         step / fill / logits on demand, rewind checks, snapshots, npudsl_model_info::prefill_tokens */
+#define NPUDSL_RUNNER_API_VERSION 6   /* 2: the source_* fields of npudsl_model_info are npudsl_sources.h's npudsl_sources_info; 3: package files,
+                                         step / fill / logits on demand, rewind checks, snapshots, npudsl_model_info::prefill_tokens;
+                                         4: npudsl_model_info::cmx_budget_bytes; 5: npudsl_runner_options::device_ctx;
+                                         6: npudsl_runner_options::share_model_with (sessions) */
 
 enum {
     NPUDSL_OK = 0,
@@ -60,6 +72,7 @@ typedef struct npudsl_model_info {
     uint32_t prefill_kv_only;       /* 1: the prefill kernel only fills the caches; the last prompt token must go through decode (a one-token eval) */
     uint32_t logits_rows;           /* the n_vocab of npudsl_runner_eval: vocab, or the rows of a head that is a subset of it (a reranker's yes / no) */
     uint32_t prefill_tokens;        /* (API 3) the most tokens one prefill launch takes, its token buffer (max_tokens is the kernel's own chunk inside a launch) */
+    uint32_t cmx_budget_bytes;      /* (API 4) the tile CMX the kernels were planned with (manifest target.cmx_budget_bytes); 0: the manifest does not say. A host that launches the kernels itself gives each this much CMX */
 } npudsl_model_info;
 
 typedef struct npudsl_weight_info {
@@ -89,6 +102,11 @@ typedef struct npudsl_runner_options {
     const npudsl_runner * share_device_with;   /* NULL, or a live runner whose NPU device this one uses too (a draft model beside its target); it must outlive this one */
     uint32_t expert_slots;      /* llm_expert_offload models: the routed experts of every layer live on the SSD, this many in a pool in memory (0: the model is not offloaded) */
     uint32_t les_prefetch;      /* LES (a model whose pipeline.expert_offload has "les"): experts read ahead per hint of the predictor heads; 0 = none (a zeroed struct), NPUDSL_LES_DEFAULT = the model's own number (none for a model without LES) */
+    void * device_ctx;          /* (API 5) NULL, or what the NPU runtime backend builds its device from (the OpenVINO backend: a pointer to its launch spec, read during create only); ignored by a backend that needs none. Not used when share_device_with is set */
+    npudsl_runner * share_model_with;   /* (API 6) NULL, or the runner whose model this one is a session of (a session, too: its model runner is used): the same manifest, weights loaded (npudsl_runner_load_package, or every source imported).
+                                           This runner uses its device, kernels, weights and scratch and allocates only its own state; npudsl_runner_prepare then makes it ready. Excludes share_device_with and device_ctx.
+                                           With expert offload it uses the model runner's expert_slots (options->expert_slots must be 0) and has its own pools and SSD reader.
+                                           The model runner may be freed before the session (its memory goes with the last session). A session loads no weights: npudsl_runner_load_package, npudsl_runner_import and npudsl_runner_weight_data refuse it */
 } npudsl_runner_options;
 #define NPUDSL_LES_DEFAULT 0xFFFFFFFFu
 
@@ -158,7 +176,8 @@ int64_t npudsl_model_find_weight(const npudsl_model * model, int32_t layer, cons
 /* Probe the NPU without creating a runner: its generation key and tile count. */
 int npudsl_device_probe(char * key, size_t key_size, uint32_t * tiles, char * err, size_t err_size);
 
-/* The runner keeps its own copy of the model; the model may be freed afterwards. */
+/* The runner keeps its own copy of the model; the model may be freed afterwards. A session (options->share_model_with) takes the model runner's: `model` may
+ * be NULL, or the same manifest (checked: the manifest text must be the same). */
 int npudsl_runner_create(const npudsl_model * model, const npudsl_runner_options * options,
                          npudsl_runner ** out, char * err, size_t err_size);
 void npudsl_runner_free(npudsl_runner * runner);

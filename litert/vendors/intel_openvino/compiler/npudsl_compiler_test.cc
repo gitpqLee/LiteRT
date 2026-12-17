@@ -100,5 +100,19 @@ TEST(NpuDslTensorsTest, OpNames) {
   EXPECT_EQ(OpName(4000), "OP4000");
 }
 
+// The cases of tflite_source.py's TestScalesRule: both sides offer the same
+// scales, or a package fulfilled on one is refused by the other.
+TEST(NpuDslTensorsTest, ScalesApplySymmetricPerRowOnly) {
+  const uint8_t zeros[16] = {};
+  uint8_t asym[16] = {};
+  asym[8] = 0x80;
+  EXPECT_TRUE(ScalesApply({2560, 9216}, 0, nullptr, 0));
+  EXPECT_TRUE(ScalesApply({2560, 9216}, 0, zeros, sizeof(zeros)));
+  EXPECT_TRUE(ScalesApply({1, 2560, 9216}, 1, nullptr, 0));
+  EXPECT_FALSE(ScalesApply({2560, 2560}, 1, nullptr, 0));   // per input channel
+  EXPECT_FALSE(ScalesApply({2560, 9216}, 0, asym, sizeof(asym)));
+  EXPECT_FALSE(ScalesApply({2560, 9216}, 2, nullptr, 0));
+}
+
 }  // namespace
 }  // namespace litert::openvino::npudsl

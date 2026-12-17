@@ -120,6 +120,14 @@ std::vector<int64_t> Ne(const litert::compiler::Tensor& t, int64_t* elements) {
   return ne;
 }
 
+// The TFLite shape of `t` (outermost first), empty if it has none.
+std::vector<int64_t> Shape(const litert::compiler::Tensor& t) {
+  auto rt = t.RankedTensorType();
+  if (!rt.HasValue()) return {};
+  const auto dims = rt.Value().Layout().Dimensions();
+  return std::vector<int64_t>(dims.begin(), dims.end());
+}
+
 }  // namespace
 
 std::string LevelAttr(absl::string_view level) {
@@ -233,6 +241,18 @@ std::vector<std::string> ResolveKeys(const std::vector<KeyInput>& tensors) {
   return keys;
 }
 
+bool ScalesApply(const std::vector<int64_t>& shape, int32_t axis,
+                 const uint8_t* zero_points, size_t zero_point_bytes) {
+  for (size_t i = 0; zero_points && i < zero_point_bytes; ++i) {
+    if (zero_points[i]) return false;
+  }
+  if (axis < 0 || static_cast<size_t>(axis) >= shape.size()) return false;
+  for (int32_t d = 0; d < axis; ++d) {
+    if (shape[d] != 1) return false;
+  }
+  return true;
+}
+
 std::string OpName(int code) {
   constexpr int kCount = static_cast<int>(sizeof(kOpNames) / sizeof(kOpNames[0]));
   return code >= 0 && code < kCount ? kOpNames[code] : absl::StrCat("OP", code);
@@ -295,8 +315,21 @@ std::map<std::string, HostTensor> HostTensors(
     h.data = bytes.data();
     h.bytes = bytes.size();
     if (t.QTypeId() == kLiteRtQuantizationBlockWise) {
-      const litert::compiler::Tensor s(t.Context(), t.BlockWiseQuantization().scales);
-      if (const char* st = TypeName(s.ElementType()); st && s.HasWeights()) {
+      const auto bw = t.BlockWiseQuantization();
+      const litert::compiler::Tensor s(t.Context(), bw.scales);
+      // blocks run along the innermost dimension: a row's scales are its own
+      bool apply = ScalesApply(Shape(t), 0, nullptr, 0);
+      if (bw.zero_points) {
+        const litert::compiler::Tensor z(t.Context(), bw.zero_points);
+        if (!z.HasWeights()) {
+          apply = false;   // zero points that cannot be read: not known to be 0
+        } else {
+          const auto zb = z.Weights().Bytes();
+          apply = apply && ScalesApply(Shape(t), 0, zb.data(), zb.size());
+        }
+      }
+      if (const char* st = TypeName(s.ElementType());
+          st && s.HasWeights() && apply) {
         HostTensor hs;
         hs.type = st;
         hs.ne = Ne(s, &elements);
@@ -308,7 +341,10 @@ std::map<std::string, HostTensor> HostTensors(
     } else if (t.QTypeId() == kLiteRtQuantizationPerChannel &&
                (h.type == "i8" || h.type == "i4")) {
       const auto pc = t.PerChannelQuantization();
-      if (pc.scales && pc.num_channels > 1) {
+      const auto* zp = reinterpret_cast<const uint8_t*>(pc.zero_points);
+      if (pc.scales && pc.num_channels > 1 &&
+          ScalesApply(Shape(t), pc.quantized_dimension, zp,
+                      zp ? pc.num_channels * sizeof(int64_t) : 0)) {
         HostTensor hs;
         hs.type = "f32";
         hs.ne = {static_cast<int64_t>(pc.num_channels)};

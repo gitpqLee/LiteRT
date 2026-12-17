@@ -66,6 +66,15 @@ std::vector<std::string> ResolveKeys(const std::vector<KeyInput>& tensors);
 // The builtin operator name of a TFLite / LiteRT op code ("OP<n>" if unknown).
 std::string OpName(int code);
 
+// Whether a quantized tensor's scales are offered as "<key>#scales": the ones a
+// contract's `mul` applies as they are, every zero point 0 (symmetric) and the
+// quantized dimension `axis` of the TFLite `shape` the outermost one that is
+// not 1 (one scale per row). Otherwise no contract that dequantizes the tensor
+// is fulfilled and the plugin falls back to OpenVINO (tflite_source.py
+// `scales_apply`, the same rule).
+bool ScalesApply(const std::vector<int64_t>& shape, int32_t axis,
+                 const uint8_t* zero_points, size_t zero_point_bytes);
+
 struct HostTensor {
   std::string type;          // f32 f16 i8 i4
   std::vector<int64_t> ne;   // innermost first, size-1 dimensions dropped
